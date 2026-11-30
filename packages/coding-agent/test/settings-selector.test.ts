@@ -86,6 +86,31 @@ describe("SettingsSelectorComponent", () => {
 		expect(onSessionShareDestinationChange.mock.calls.flat()).toEqual(["gist", "radius", "auto"]);
 	});
 
+	it("toggles individual notices in the notices submenu", () => {
+		const onNoticeChange = vi.fn();
+		const config = {
+			notices: { cacheMisses: true, cacheWarming: true, compactionCosts: true, reasoningDrops: true },
+			warnings: {},
+			defaultModel: "not set",
+			availableDefaultModels: [],
+			modelThinkingLevels: {},
+			availableThemes: [],
+		} as unknown as SettingsConfig;
+		const callbacks = { onNoticeChange, onCancel: () => {} } as unknown as SettingsCallbacks;
+		const list = new SettingsSelectorComponent(config, callbacks).getSettingsList();
+
+		list.selectItem("notices");
+		list.handleInput("\r");
+		const output = stripAnsi(list.render(120).join("\n"));
+		expect(output).toContain("Cache misses");
+		expect(output).toContain("Reasoning drops");
+
+		for (let i = 0; i < 3; i++) list.handleInput("\x1b[B");
+		list.handleInput("\r");
+
+		expect(onNoticeChange.mock.calls).toEqual([["reasoningDrops", false]]);
+	});
+
 	it("keeps the configured fixed theme marked while browsing", () => {
 		const config = {
 			defaultModel: "not set",
@@ -105,12 +130,12 @@ describe("SettingsSelectorComponent", () => {
 		expect(output).toMatch(
 			/ {4}system +Theme created from your terminal's colors\n {4}automatic +Use separate themes/,
 		);
-		expect(output).toContain("› ✓ dark");
+		expect(output).toContain("→ ✓ dark");
 
 		list.handleInput("\x1b[B");
 		output = stripAnsi(list.render(120).join("\n"));
 		expect(output).toContain("  ✓ dark");
-		expect(output).toContain("›   light");
+		expect(output).toContain("→   light");
 	});
 
 	it("keeps a configured automatic theme marked while browsing", () => {
@@ -130,12 +155,12 @@ describe("SettingsSelectorComponent", () => {
 		list.handleInput("\r");
 		list.handleInput("\r");
 		let output = stripAnsi(list.render(120).join("\n"));
-		expect(output).toContain("› ✓ light");
+		expect(output).toContain("→ ✓ light");
 
 		list.handleInput("\x1b[B");
 		output = stripAnsi(list.render(120).join("\n"));
 		expect(output).toContain("  ✓ light");
-		expect(output).toContain("›   other");
+		expect(output).toContain("→   other");
 	});
 
 	it("keeps the configured per-model thinking level marked while browsing", async () => {
@@ -158,13 +183,13 @@ describe("SettingsSelectorComponent", () => {
 		list.handleInput("\r");
 
 		let output = stripAnsi(list.render(120).join("\n"));
-		expect(output).toContain("› ✓ medium");
+		expect(output).toContain("→ ✓ medium");
 		expect(output).toContain("    (clear override)");
 
 		list.handleInput("\x1b[B");
 		output = stripAnsi(list.render(120).join("\n"));
 		expect(output).toContain("  ✓ medium");
-		expect(output).toContain("›   high");
+		expect(output).toContain("→   high");
 	});
 
 	it("pages a searchable submenu with selection page keys (#7629)", () => {

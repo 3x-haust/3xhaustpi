@@ -11,12 +11,12 @@ import { stripBom } from "../utils/text.ts";
 import { DEFAULT_HTTP_IDLE_TIMEOUT_MS, parseHttpIdleTimeoutMs } from "./http-dispatcher.ts";
 import { SETTINGS_DEFAULTS } from "./settings-defaults.ts";
 import type {
-	CacheRetentionSetting,
 	CacheWarmingMode,
 	CompactionModelOverride,
 	DefaultProjectTrust,
 	FullscreenExitOutput,
 	MermaidRenderingMode,
+	NoticeSettings,
 	PackageSource,
 	QuietStartup,
 	SessionShareDestination,
@@ -29,7 +29,6 @@ import type {
 
 export type {
 	BranchSummarySettings,
-	CacheRetentionSetting,
 	CacheWarmingMode,
 	CodemodeMode,
 	CodemodeSettings,
@@ -40,6 +39,7 @@ export type {
 	ImageSettings,
 	MarkdownSettings,
 	MermaidRenderingMode,
+	NoticeSettings,
 	PackageSource,
 	ProviderRetrySettings,
 	QuietStartup,
@@ -54,7 +54,6 @@ export type {
 } from "./settings-schema.ts";
 /** Cache-warming profile. "idle" also warms between agent runs. */
 export const CACHE_WARMING_MODES = ["off", "streaming", "idle"] as const satisfies readonly CacheWarmingMode[];
-export const CACHE_RETENTION_SETTINGS = ["auto", "short", "long"] as const satisfies readonly CacheRetentionSetting[];
 
 const DEFAULT_COMPACTION_TOKEN_SETTINGS: Required<CompactionModelOverride> = {
 	reserveTokens: SETTINGS_DEFAULTS.compaction.reserveTokens,
@@ -409,6 +408,20 @@ export class SettingsManager {
 			settings.transport = settings.websockets ? "websocket" : "sse";
 			delete settings.websockets;
 		}
+
+		// Migrate showCacheMissNotices -> notices.*; keys already set in notices win
+		if (typeof settings.showCacheMissNotices === "boolean") {
+			const shown = settings.showCacheMissNotices;
+			const notices = typeof settings.notices === "object" && settings.notices !== null ? settings.notices : {};
+			settings.notices = {
+				cacheMisses: shown,
+				cacheWarming: shown,
+				compactionCosts: shown,
+				reasoningDrops: shown,
+				...notices,
+			};
+		}
+		delete settings.showCacheMissNotices;
 
 		// Migrate old skills object format to new array format
 		if (
@@ -833,16 +846,6 @@ export class SettingsManager {
 		this.save();
 	}
 
-	getSharedPromptCache(): boolean {
-		return this.settings.sharedPromptCache ?? SETTINGS_DEFAULTS.sharedPromptCache;
-	}
-
-	setSharedPromptCache(enabled: boolean): void {
-		this.globalSettings.sharedPromptCache = enabled;
-		this.markModified("sharedPromptCache");
-		this.save();
-	}
-
 	getCompactionEnabled(): boolean {
 		return this.settings.compaction?.enabled ?? SETTINGS_DEFAULTS.compaction.enabled;
 	}
@@ -905,26 +908,6 @@ export class SettingsManager {
 		};
 	}
 
-	getContextPruningSettings(): { enabled: boolean; protectRecentTokens: number; minSavingsTokens: number } {
-		const pruning = this.settings.contextPruning;
-		const defaults = SETTINGS_DEFAULTS.contextPruning;
-		return {
-			enabled: pruning?.enabled ?? defaults.enabled,
-			protectRecentTokens: pruning?.protectRecentTokens ?? defaults.protectRecentTokens,
-			minSavingsTokens: pruning?.minSavingsTokens ?? defaults.minSavingsTokens,
-		};
-	}
-
-	/** Whether compaction summarizes on the session's cached request prefix first. */
-	getCompactionReuseCache(): boolean {
-		return this.settings.compaction?.reuseCache ?? SETTINGS_DEFAULTS.compaction.reuseCache;
-	}
-
-	/** Absolute context size that triggers compaction on large windows; read only by the threshold check. */
-	getCompactionMaxContextTokens(): number {
-		return this.settings.compaction?.maxContextTokens ?? SETTINGS_DEFAULTS.compaction.maxContextTokens;
-	}
-
 	getBranchSummarySettings(): { reserveTokens: number; skipPrompt: boolean } {
 		return {
 			reserveTokens: this.settings.branchSummary?.reserveTokens ?? SETTINGS_DEFAULTS.branchSummary.reserveTokens,
@@ -971,12 +954,6 @@ export class SettingsManager {
 		this.save();
 	}
 
-	/** Prompt cache lifetime for session requests; see resolveSessionCacheRetention. */
-	getCacheRetention(): CacheRetentionSetting {
-		const value = this.settings.cacheRetention;
-		return value !== undefined && CACHE_RETENTION_SETTINGS.includes(value) ? value : SETTINGS_DEFAULTS.cacheRetention;
-	}
-
 	/** Read from global settings only because warming costs money. */
 	getCacheWarmingMode(): CacheWarmingMode {
 		const mode = this.globalSettings.cacheWarming;
@@ -1006,10 +983,6 @@ export class SettingsManager {
 		return this.settings.hideThinkingBlock ?? SETTINGS_DEFAULTS.hideThinkingBlock;
 	}
 
-	getShowCacheMissNotices(): boolean {
-		return this.settings.showCacheMissNotices ?? SETTINGS_DEFAULTS.showCacheMissNotices;
-	}
-
 	getExternalEditorCommand(): string {
 		const configuredEditor = this.settings.externalEditor;
 		if (typeof configuredEditor === "string" && configuredEditor.trim() !== "") {
@@ -1025,12 +998,6 @@ export class SettingsManager {
 	setHideThinkingBlock(hide: boolean): void {
 		this.globalSettings.hideThinkingBlock = hide;
 		this.markModified("hideThinkingBlock");
-		this.save();
-	}
-
-	setShowCacheMissNotices(show: boolean): void {
-		this.globalSettings.showCacheMissNotices = show;
-		this.markModified("showCacheMissNotices");
 		this.save();
 	}
 
@@ -1094,16 +1061,6 @@ export class SettingsManager {
 	setCollapseChangelog(collapse: boolean): void {
 		this.globalSettings.collapseChangelog = collapse;
 		this.markModified("collapseChangelog");
-		this.save();
-	}
-
-	getEnableInstallTelemetry(): boolean {
-		return this.settings.enableInstallTelemetry ?? SETTINGS_DEFAULTS.enableInstallTelemetry;
-	}
-
-	setEnableInstallTelemetry(enabled: boolean): void {
-		this.globalSettings.enableInstallTelemetry = enabled;
-		this.markModified("enableInstallTelemetry");
 		this.save();
 	}
 
@@ -1490,6 +1447,18 @@ export class SettingsManager {
 	setWarnings(warnings: WarningSettings): void {
 		this.globalSettings.warnings = { ...warnings };
 		this.markModified("warnings");
+		this.save();
+	}
+
+	/** Which transcript notices to show, with defaults filled in. */
+	getNotices(): Required<NoticeSettings> {
+		return { ...SETTINGS_DEFAULTS.notices, ...this.settings.notices };
+	}
+
+	/** Show or hide one transcript notice. Writes only that key, so the other notices keep following their defaults. */
+	setNotice(key: keyof NoticeSettings, shown: boolean): void {
+		this.globalSettings.notices = { ...this.globalSettings.notices, [key]: shown };
+		this.markModified("notices", key);
 		this.save();
 	}
 }

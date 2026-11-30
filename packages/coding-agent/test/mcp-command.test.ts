@@ -4,6 +4,7 @@ import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { ProjectTrustStore } from "../src/core/trust-manager.ts";
 import { runMcpCommand } from "../src/extensions/mcp/cli.ts";
+import { startOAuthMcpServer } from "./suite/mcp-oauth-server.ts";
 
 const FIXTURE = resolve(import.meta.dirname, "../../mcp/test/fixtures/stdio-server.mjs");
 
@@ -14,7 +15,12 @@ describe("pi mcp", () => {
 		while (dirs.length > 0) rmSync(dirs.pop() ?? "", { recursive: true, force: true });
 	});
 
-	async function run(args: string[], servers: Record<string, unknown> | undefined, dir?: string) {
+	async function run(
+		args: string[],
+		servers: Record<string, unknown> | undefined,
+		dir?: string,
+		providerToken?: (provider: string) => Promise<string | undefined>,
+	) {
 		const agentDir = dir ?? mkdtempSync(join(tmpdir(), "pi-mcp-command-"));
 		if (!dir) dirs.push(agentDir);
 		if (servers) writeFileSync(join(agentDir, "mcp.json"), JSON.stringify({ mcpServers: servers }));
@@ -22,6 +28,7 @@ describe("pi mcp", () => {
 		const exitCode = await runMcpCommand(args, {
 			cwd: agentDir,
 			agentDir,
+			providerToken,
 			log: (line) => output.push(line),
 			error: (line) => output.push(line),
 		});
@@ -36,29 +43,6 @@ describe("pi mcp", () => {
 		parked: { command: process.execPath, args: [FIXTURE], enabled: false },
 		bad: { args: ["no command"] },
 	};
-
-	it("reads and writes the MCP folder it is given (PI_MCP_DIR) instead of the agent directory", async () => {
-		const agentDir = mkdtempSync(join(tmpdir(), "pi-mcp-agent-"));
-		const mcpDir = mkdtempSync(join(tmpdir(), "pi-mcp-dir-"));
-		dirs.push(agentDir, mcpDir);
-		writeFileSync(join(agentDir, "mcp.json"), JSON.stringify({ mcpServers: { other: servers.fixture } }));
-		const output: string[] = [];
-		const options = {
-			cwd: agentDir,
-			agentDir,
-			mcpDir,
-			log: (line: string) => output.push(line),
-			error: (line: string) => output.push(line),
-		};
-		expect(await runMcpCommand(["add", "own", "--", process.execPath, FIXTURE], options)).toBe(0);
-		expect(readConfig(join(mcpDir, "mcp.json"))).toMatchObject({
-			mcpServers: { own: { command: process.execPath } },
-		});
-		output.length = 0;
-		expect(await runMcpCommand(["list"], options)).toBe(0);
-		expect(output.join("\n")).toContain("own: connected");
-		expect(output.join("\n")).not.toContain("other");
-	});
 
 	it("lists servers with their state, tools, and errors, and fails while anything is wrong", async () => {
 		const { exitCode, output } = await run(["list"], servers);
@@ -102,6 +86,36 @@ describe("pi mcp", () => {
 		expect((await run(["login", "fixtures"], servers)).output).toBe(
 			'No MCP server named "fixtures". Did you mean "fixture"? Configured: fixture, broken, parked.',
 		);
+	});
+
+	it("sends the token of the provider named by auth.provider", async () => {
+		const server = await startOAuthMcpServer();
+		try {
+			const radius = { radius: { url: server.url, auth: { provider: "radius" } } };
+			const token = server.issueAccessToken();
+			const requested: string[] = [];
+			const signedIn = await run(["list"], radius, undefined, async (provider) => {
+				requested.push(provider);
+				return token;
+			});
+			expect(signedIn).toMatchObject({ exitCode: 0, output: expect.stringContaining("radius: connected, 1 tool") });
+			expect(requested).toContain("radius");
+
+			// Without the provider's credentials the hint names the provider's /login, not `pi mcp login`.
+			const signedOut = await run(["list"], radius, undefined, async () => undefined);
+			expect(signedOut.exitCode).toBe(1);
+			expect(signedOut.output).toContain("radius: needs sign-in (codemode, global)");
+			expect(signedOut.output).toContain("  sign in with: /login radius in pi");
+
+			for (const command of ["login", "logout"]) {
+				expect(await run([command, "radius"], radius)).toMatchObject({
+					exitCode: 1,
+					output: `MCP server "radius" uses the credentials of provider "radius". Run "pi auth ${command} radius".`,
+				});
+			}
+		} finally {
+			await server.close();
+		}
 	});
 
 	it("reports options as typed", async () => {

@@ -8,7 +8,6 @@ import type {
 	ImageContent,
 	Message,
 	Model,
-	ServerToolContent,
 	SimpleStreamOptions,
 	StreamFunction,
 	StreamOptions,
@@ -51,7 +50,7 @@ export interface FauxModelDefinition {
 	maxTokens?: number;
 }
 
-export type FauxContentBlock = TextContent | ThinkingContent | ToolCall | ServerToolContent;
+export type FauxContentBlock = TextContent | ThinkingContent | ToolCall;
 
 export function fauxText(text: string): TextContent {
 	return { type: "text", text };
@@ -85,7 +84,6 @@ export function fauxAssistantMessage(
 		errorMessage?: string;
 		responseId?: string;
 		timestamp?: number;
-		usage?: Usage;
 	} = {},
 ): AssistantMessage {
 	return {
@@ -94,7 +92,7 @@ export function fauxAssistantMessage(
 		api: DEFAULT_API,
 		provider: DEFAULT_PROVIDER,
 		model: DEFAULT_MODEL_ID,
-		usage: options.usage ?? DEFAULT_USAGE,
+		usage: DEFAULT_USAGE,
 		stopReason: options.stopReason ?? "stop",
 		...(options.deferred === undefined ? {} : { deferred: options.deferred }),
 		...(options.errorMessage === undefined ? {} : { errorMessage: options.errorMessage }),
@@ -180,7 +178,7 @@ function contentToText(content: string | Array<TextContent | ImageContent>): str
 		.join("\n");
 }
 
-function assistantContentToText(content: AssistantMessage["content"]): string {
+function assistantContentToText(content: Array<TextContent | ThinkingContent | ToolCall>): string {
 	return content
 		.map((block) => {
 			if (block.type === "text") {
@@ -188,9 +186,6 @@ function assistantContentToText(content: AssistantMessage["content"]): string {
 			}
 			if (block.type === "thinking") {
 				return block.thinking;
-			}
-			if (block.type === "serverTool") {
-				return `${block.name}:${JSON.stringify(block.raw)}`;
 			}
 			return `${block.name}:${JSON.stringify(block.arguments)}`;
 		})
@@ -429,14 +424,6 @@ async function streamWithDeltas(
 			continue;
 		}
 
-		if (block.type === "serverTool") {
-			// Server tools run at the provider, so the block arrives whole, as hosted web search does.
-			partial.content = [...partial.content, block];
-			stream.push({ type: "servertool_start", contentIndex: index, partial: { ...partial } });
-			stream.push({ type: "servertool_end", contentIndex: index, serverTool: block, partial: { ...partial } });
-			continue;
-		}
-
 		partial.content = [...partial.content, { type: "toolCall", id: block.id, name: block.name, arguments: {} }];
 		stream.push({ type: "toolcall_start", contentIndex: index, partial: { ...partial } });
 		// Partial arguments come from the same parser real providers use, so consumers see them grow.
@@ -529,10 +516,12 @@ export function createFauxCore(options: RegisterFauxProviderOptions) {
 		requestModel: Model<string>,
 	): Promise<AssistantMessage> => {
 		const resolved = typeof step === "function" ? await step(context, streamOptions, state, requestModel) : step;
-		const message = cloneMessage(resolved, api, provider, requestModel.id);
-		// Only the helper's default usage is a placeholder; explicit usage can be all zeros.
-		if (resolved.usage !== undefined && resolved.usage !== DEFAULT_USAGE) return message;
-		return withUsageEstimate(message, context, streamOptions, promptCache);
+		return withUsageEstimate(
+			cloneMessage(resolved, api, provider, requestModel.id),
+			context,
+			streamOptions,
+			promptCache,
+		);
 	};
 
 	const stream: StreamFunction<string, SimpleStreamOptions> = (requestModel, context, streamOptions) => {

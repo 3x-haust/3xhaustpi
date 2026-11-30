@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { normalizeSessionName, parseArgs, resolveSharedPromptCache } from "../src/cli/args.ts";
+import { normalizeSessionName, parseArgs } from "../src/cli/args.ts";
 
 describe("parseArgs", () => {
 	describe("--version flag", () => {
@@ -568,22 +568,61 @@ describe("parseArgs", () => {
 			expect(result.messages).toEqual(["Do the task"]);
 		});
 	});
+});
 
-	describe("--shared-prompt-cache flag", () => {
-		test("enables the shared prompt cache for the run, also in RPC mode", () => {
-			const result = parseArgs(["--mode", "rpc", "--shared-prompt-cache"]);
-			expect(result.mode).toBe("rpc");
-			expect(result.sharedPromptCache).toBe(true);
-			expect(resolveSharedPromptCache(result, {})).toBe(true);
-		});
+describe("parseArgs resumeFlags", () => {
+	test("records restriction and resource flags as typed, in order, with their values", () => {
+		const result = parseArgs([
+			"-t",
+			"read,grep",
+			"--no-extensions",
+			"-e",
+			"./ext.ts",
+			"--extension",
+			"/abs/other.ts",
+			"--skill",
+			"./skills",
+			"--append-system-prompt",
+			"Be terse",
+			"-na",
+		]);
 
-		test("falls back to PI_SHARED_PROMPT_CACHE, then to the setting", () => {
-			const result = parseArgs(["--mode", "rpc"]);
-			expect(result.sharedPromptCache).toBeUndefined();
-			expect(resolveSharedPromptCache(result, { PI_SHARED_PROMPT_CACHE: "1" })).toBe(true);
-			expect(resolveSharedPromptCache(result, { PI_SHARED_PROMPT_CACHE: "true" })).toBe(true);
-			expect(resolveSharedPromptCache(result, { PI_SHARED_PROMPT_CACHE: "0" })).toBe(false);
-			expect(resolveSharedPromptCache(result, {})).toBe(false);
-		});
+		expect(result.resumeFlags).toEqual([
+			"-t",
+			"read,grep",
+			"--no-extensions",
+			"-e",
+			"./ext.ts",
+			"--extension",
+			"/abs/other.ts",
+			"--skill",
+			"./skills",
+			"--append-system-prompt",
+			"Be terse",
+			"-na",
+		]);
+	});
+
+	test("leaves out flags kept in the session, session pickers, secrets, cosmetics and messages", () => {
+		const result = parseArgs([
+			"--model",
+			"sonnet",
+			"--thinking",
+			"high",
+			"--api-key",
+			"secret",
+			"--session",
+			"abc",
+			"-c",
+			"--offline",
+			"--tools",
+			"read",
+			"@notes.md",
+			"hello",
+			"--",
+			"--no-tools",
+		]);
+
+		expect(result.resumeFlags).toEqual(["--tools", "read"]);
 	});
 });

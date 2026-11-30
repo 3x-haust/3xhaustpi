@@ -8,18 +8,16 @@ import {
 	getModel,
 	type Model,
 } from "@earendil-works/pi-ai/compat";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentSession } from "../src/core/agent-session.ts";
 import type { AgentSessionRuntime } from "../src/core/agent-session-runtime.ts";
 import { AuthStorage } from "../src/core/auth-storage.ts";
-import type {
-	ExtensionUIContext,
-	ExtensionUIDialogOptions,
-	LoadExtensionsResult,
-} from "../src/core/extensions/index.ts";
+import type { LoadExtensionsResult } from "../src/core/extensions/index.ts";
 import { SessionManager } from "../src/core/session-manager.ts";
 import { SettingsManager } from "../src/core/settings-manager.ts";
 import { runRpcMode } from "../src/modes/rpc/rpc-mode.ts";
+import type * as Shell from "../src/utils/shell.ts";
+import { killTrackedDetachedChildren } from "../src/utils/shell.ts";
 import { createInMemoryModelRegistry, getModelRuntime } from "./model-runtime-test-utils.ts";
 import { createTestExtensionsResult, createTestResourceLoader } from "./utilities.ts";
 
@@ -38,6 +36,11 @@ vi.mock("../src/core/output-guard.js", () => ({
 }));
 
 vi.mock("../src/modes/interactive/theme/theme.js", () => ({ theme: {} }));
+
+vi.mock("../src/utils/shell.js", async (importOriginal) => {
+	const actual = await importOriginal<typeof Shell>();
+	return { ...actual, killTrackedDetachedChildren: vi.fn(actual.killTrackedDetachedChildren) };
+});
 
 vi.mock("../src/modes/rpc/jsonl.js", () => ({
 	attachJsonlLineReader: vi.fn((_stream: NodeJS.ReadableStream, onLine: (line: string) => void) => {
@@ -166,32 +169,17 @@ async function createRuntimeHost(options: {
 
 async function startRpcMode(options: Parameters<typeof createRuntimeHost>[0]): Promise<{
 	lineHandler: (line: string) => void;
+	runtimeHost: AgentSessionRuntime;
 	cleanup: () => Promise<void>;
 }> {
 	rpcIo.outputLines = [];
 	rpcIo.lineHandler = undefined;
 
 	const { runtimeHost, cleanup } = await createRuntimeHost(options);
-	const watchedSignals = ["SIGTERM", "SIGHUP"] as const;
-	const previousSignals = new Map(watchedSignals.map((signal) => [signal, new Set(process.listeners(signal))]));
-	const previousInputEnd = new Set(process.stdin.listeners("end"));
 	void runRpcMode(runtimeHost);
 	await vi.waitFor(() => expect(rpcIo.lineHandler).toBeDefined());
 
-	return {
-		lineHandler: rpcIo.lineHandler!,
-		cleanup: async () => {
-			await cleanup();
-			for (const signal of watchedSignals) {
-				for (const listener of process.listeners(signal)) {
-					if (!previousSignals.get(signal)?.has(listener)) process.off(signal, listener as () => void);
-				}
-			}
-			for (const listener of process.stdin.listeners("end")) {
-				if (!previousInputEnd.has(listener)) process.stdin.off("end", listener as () => void);
-			}
-		},
-	};
+	return { lineHandler: rpcIo.lineHandler!, runtimeHost, cleanup };
 }
 
 describe("RPC prompt response semantics", () => {
@@ -469,135 +457,211 @@ describe("RPC prompt response semantics", () => {
 			await cleanup();
 		}
 	});
+});
 
-	it.each(["abort", "timeout"] as const)(
-		"cancels only the matching parallel dialog on %s and ignores late replies",
-		async (reason) => {
-			let ui!: ExtensionUIContext;
-			const { lineHandler, cleanup } = await startRpcMode({
-				withAuth: false,
-				responseDelayMs: 0,
-				extensionsResult: await createTestExtensionsResult([
-					(pi) => {
-						pi.on("session_start", (_event, ctx) => {
-							ui = ctx.ui;
-						});
-					},
-				]),
-			});
+describe("RPC extension shutdown requests", () => {
+	afterEach(() => {
+		rpcIo.outputLines = [];
+		rpcIo.lineHandler = undefined;
+		vi.restoreAllMocks();
+	});
 
-			vi.useFakeTimers();
-			try {
-				const dialogs = [
-					(opts: ExtensionUIDialogOptions) => ui.confirm("Same title", "Allow?", opts),
-					(opts: ExtensionUIDialogOptions) => ui.select("Same title", ["Allow"], opts),
-					(opts: ExtensionUIDialogOptions) => ui.input("Same title", "Value", opts),
-				];
-				for (const dialog of dialogs) {
-					rpcIo.outputLines = [];
-					const controller = new AbortController();
-					const kept = dialog({});
-					const cancelled = dialog({ signal: controller.signal, timeout: 100 });
-					const requests = parseOutputLines(rpcIo.outputLines).filter(
-						(record) => record.type === "extension_ui_request",
-					);
-					expect(requests).toHaveLength(2);
-					const [keptRequest, cancelledRequest] = requests;
-					if (reason === "abort") controller.abort();
-					else await vi.advanceTimersByTimeAsync(100);
+	// #11599: an async ctx.shutdown() while idle must not wait for another stdin command.
+	it("shuts down an idle session when an extension requests shutdown asynchronously", async () => {
+		const exitSpy = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
+		let requestShutdown: (() => void) | undefined;
+		const { cleanup } = await startRpcMode({
+			withAuth: false,
+			responseDelayMs: 0,
+			extensionsResult: await createTestExtensionsResult([
+				(pi) => {
+					pi.on("session_start", (_event, ctx) => {
+						requestShutdown = () => ctx.shutdown();
+					});
+				},
+			]),
+		});
 
-					expect(await cancelled).toBe(cancelledRequest.method === "confirm" ? false : undefined);
-					lineHandler(
-						JSON.stringify({
-							type: "extension_ui_response",
-							id: cancelledRequest.id,
-							confirmed: true,
-							value: "late",
-						}),
-					);
-					lineHandler(
-						JSON.stringify({
-							type: "extension_ui_response",
-							id: keptRequest.id,
-							confirmed: true,
-							value: "Allow",
-						}),
-					);
-					expect(await kept).toBe(keptRequest.method === "confirm" ? true : "Allow");
-					controller.abort();
-					await vi.advanceTimersByTimeAsync(100);
-					expect(
-						parseOutputLines(rpcIo.outputLines).filter((record) => record.type === "extension_ui_cancel"),
-					).toEqual([{ type: "extension_ui_cancel", id: cancelledRequest.id }]);
-				}
-			} finally {
-				vi.useRealTimers();
-				await cleanup();
-			}
-		},
-	);
+		try {
+			await vi.waitFor(() => expect(requestShutdown).toBeDefined());
+			expect(exitSpy).not.toHaveBeenCalled();
+			requestShutdown!();
+			await vi.waitFor(() => expect(exitSpy).toHaveBeenCalledWith(0));
+			expect(exitSpy).toHaveBeenCalledTimes(1);
+		} finally {
+			await cleanup();
+		}
+	});
 
-	it("does not emit cancellation after a dialog response or for an already aborted request", async () => {
-		let ui!: ExtensionUIContext;
+	it("writes the command response before shutting down for a shutdown requested by an extension command", async () => {
+		const exitSpy = vi.spyOn(process, "exit").mockImplementation((() => {
+			rpcIo.outputLines.push(`${JSON.stringify({ type: "exit" })}\n`);
+		}) as never);
+		const { lineHandler, cleanup } = await startRpcMode({
+			withAuth: false,
+			responseDelayMs: 0,
+			extensionsResult: await createTestExtensionsResult([
+				(pi) => {
+					pi.registerCommand("quit-now", {
+						handler: async (_args, ctx) => {
+							ctx.shutdown();
+							await sleep(10);
+						},
+					});
+				},
+			]),
+		});
+
+		try {
+			lineHandler(JSON.stringify({ id: "q", type: "prompt", message: "/quit-now" }));
+			await vi.waitFor(() => expect(exitSpy).toHaveBeenCalledTimes(1));
+			const types = parseOutputLines(rpcIo.outputLines).map((line) => (line.id === "q" ? "response" : line.type));
+			expect(types.indexOf("response")).toBeGreaterThanOrEqual(0);
+			expect(types.indexOf("response")).toBeLessThan(types.indexOf("exit"));
+		} finally {
+			await cleanup();
+		}
+	});
+
+	it("waits for a command that arrives before an idle shutdown request is processed", async () => {
+		const exitSpy = vi.spyOn(process, "exit").mockImplementation((() => {
+			rpcIo.outputLines.push(`${JSON.stringify({ type: "exit" })}\n`);
+		}) as never);
+		let requestShutdown: (() => void) | undefined;
 		const { lineHandler, cleanup } = await startRpcMode({
 			withAuth: false,
 			responseDelayMs: 0,
 			extensionsResult: await createTestExtensionsResult([
 				(pi) => {
 					pi.on("session_start", (_event, ctx) => {
-						ui = ctx.ui;
+						requestShutdown = () => ctx.shutdown();
+					});
+					pi.registerCommand("slow", {
+						handler: async () => {
+							await sleep(50);
+						},
 					});
 				},
 			]),
 		});
 
-		vi.useFakeTimers();
 		try {
-			for (const response of [{ confirmed: true }, { cancelled: true }]) {
-				rpcIo.outputLines = [];
-				const controller = new AbortController();
-				const result = ui.confirm("Allow?", "Proceed?", { signal: controller.signal, timeout: 100 });
-				const request = parseOutputLines(rpcIo.outputLines).find(
-					(record) => record.type === "extension_ui_request",
-				)!;
-				lineHandler(JSON.stringify({ type: "extension_ui_response", id: request.id, ...response }));
-				expect(await result).toBe("confirmed" in response);
-				controller.abort();
-				await vi.advanceTimersByTimeAsync(100);
-				expect(
-					parseOutputLines(rpcIo.outputLines).filter((record) => record.type === "extension_ui_cancel"),
-				).toEqual([]);
-				rpcIo.outputLines = [];
-				expect(await ui.confirm("Allow?", "Proceed?", { signal: controller.signal })).toBe(false);
-				expect(parseOutputLines(rpcIo.outputLines)).toEqual([]);
-			}
+			await vi.waitFor(() => expect(requestShutdown).toBeDefined());
+			// The idle check is scheduled for the next tick; the command starts before it runs.
+			requestShutdown!();
+			lineHandler(JSON.stringify({ id: "s", type: "prompt", message: "/slow" }));
+			await vi.waitFor(() => expect(exitSpy).toHaveBeenCalledTimes(1));
+			const types = parseOutputLines(rpcIo.outputLines).map((line) => (line.id === "s" ? "response" : line.type));
+			expect(types.filter((type) => type === "response" || type === "exit")).toEqual(["response", "exit"]);
 		} finally {
-			vi.useRealTimers();
+			await cleanup();
+		}
+	});
+});
+
+describe("RPC shutdown triggers", () => {
+	// Earlier tests leave RPC instances listening (process.exit never runs). Detach every signal and
+	// stdin "end" listener so emitted triggers reach only this test's instance, then restore them.
+	const signals: NodeJS.Signals[] = ["SIGTERM", "SIGHUP"];
+	let savedSignalListeners: Array<[NodeJS.Signals, NodeJS.SignalsListener[]]> = [];
+	let savedEndListeners: Array<() => void> = [];
+
+	beforeEach(() => {
+		savedSignalListeners = signals.map((signal) => [signal, process.listeners(signal)]);
+		savedEndListeners = process.stdin.listeners("end") as Array<() => void>;
+		for (const signal of signals) process.removeAllListeners(signal);
+		process.stdin.removeAllListeners("end");
+	});
+
+	afterEach(() => {
+		for (const signal of signals) process.removeAllListeners(signal);
+		process.stdin.removeAllListeners("end");
+		for (const [signal, listeners] of savedSignalListeners) {
+			for (const listener of listeners) process.on(signal, listener);
+		}
+		for (const listener of savedEndListeners) process.stdin.on("end", listener);
+		rpcIo.outputLines = [];
+		rpcIo.lineHandler = undefined;
+		vi.restoreAllMocks();
+	});
+
+	async function startWithSlowDispose() {
+		const exitSpy = vi.spyOn(process, "exit").mockImplementation((() => undefined) as never);
+		vi.spyOn(process.stdin, "pause").mockImplementation(() => process.stdin);
+		const started = await startRpcMode({ withAuth: false, responseDelayMs: 0 });
+		let finishDispose = () => {};
+		const disposeFinished = new Promise<void>((resolve) => {
+			finishDispose = resolve;
+		});
+		vi.mocked(started.runtimeHost.dispose).mockImplementation(() => disposeFinished);
+		return { ...started, exitSpy, finishDispose };
+	}
+
+	// fcatuhe's report on #11599: Paseo closes stdin and sends SIGTERM together.
+	it("lets a shutdown started by stdin EOF finish when one SIGTERM follows", async () => {
+		const { runtimeHost, exitSpy, finishDispose, cleanup } = await startWithSlowDispose();
+		try {
+			process.stdin.emit("end");
+			await vi.waitFor(() => expect(runtimeHost.dispose).toHaveBeenCalledTimes(1));
+			// Without a listener, a real SIGTERM would kill the process mid-dispose.
+			expect(process.listenerCount("SIGTERM")).toBe(1);
+			process.emit("SIGTERM");
+			await sleep(10);
+			expect(exitSpy).not.toHaveBeenCalled();
+
+			finishDispose();
+			await vi.waitFor(() => expect(exitSpy).toHaveBeenCalledWith(0));
+			expect(exitSpy).toHaveBeenCalledTimes(1);
+		} finally {
 			await cleanup();
 		}
 	});
 
-	it("answers warm once the warm-up finished, without touching the transcript", async () => {
-		const { lineHandler, cleanup } = await startRpcMode({ withAuth: true, responseDelayMs: 0 });
-
+	it("lets a shutdown started by SIGTERM finish when stdin EOF follows", async () => {
+		const { runtimeHost, exitSpy, finishDispose, cleanup } = await startWithSlowDispose();
 		try {
-			lineHandler(JSON.stringify({ id: "w1", type: "warm" }));
-			await vi.waitFor(() => {
-				const response = parseOutputLines(rpcIo.outputLines).find((record) => record.id === "w1");
-				expect(response).toMatchObject({
-					type: "response",
-					command: "warm",
-					success: true,
-					data: { warmed: true, cacheWrite: 0 },
-				});
-			});
-			expect(parseOutputLines(rpcIo.outputLines).some((record) => record.type === "message_start")).toBe(false);
+			process.emit("SIGTERM");
+			await vi.waitFor(() => expect(runtimeHost.dispose).toHaveBeenCalledTimes(1));
+			process.stdin.emit("end");
+			await sleep(10);
+			expect(exitSpy).not.toHaveBeenCalled();
 
-			lineHandler(JSON.stringify({ id: "w2", type: "get_session_stats" }));
-			await vi.waitFor(() => {
-				const stats = parseOutputLines(rpcIo.outputLines).find((record) => record.id === "w2");
-				expect(stats).toMatchObject({ success: true, data: { userMessages: 0, assistantMessages: 0 } });
-			});
+			finishDispose();
+			await vi.waitFor(() => expect(exitSpy).toHaveBeenCalledWith(143));
+			expect(exitSpy).toHaveBeenCalledTimes(1);
+			expect(runtimeHost.dispose).toHaveBeenCalledTimes(1);
+		} finally {
+			await cleanup();
+		}
+	});
+
+	// On Windows, dispose() kills a running `bash` command with an asynchronous taskkill, which lost the
+	// race with process.exit and left the command's processes running.
+	it("kills tracked shell trees after dispose on stdin EOF", async () => {
+		vi.mocked(killTrackedDetachedChildren).mockClear();
+		const { runtimeHost, exitSpy, finishDispose, cleanup } = await startWithSlowDispose();
+		try {
+			process.stdin.emit("end");
+			await vi.waitFor(() => expect(runtimeHost.dispose).toHaveBeenCalledTimes(1));
+			expect(killTrackedDetachedChildren).not.toHaveBeenCalled();
+
+			finishDispose();
+			await vi.waitFor(() => expect(exitSpy).toHaveBeenCalledWith(0));
+			expect(killTrackedDetachedChildren).toHaveBeenCalledTimes(1);
+		} finally {
+			await cleanup();
+		}
+	});
+
+	it("exits at once on a repeated signal during shutdown", async () => {
+		const { runtimeHost, exitSpy, cleanup } = await startWithSlowDispose();
+		try {
+			process.stdin.emit("end");
+			await vi.waitFor(() => expect(runtimeHost.dispose).toHaveBeenCalledTimes(1));
+			process.emit("SIGTERM");
+			process.emit("SIGTERM");
+			expect(exitSpy).toHaveBeenCalledTimes(1);
+			expect(exitSpy).toHaveBeenCalledWith(143);
 		} finally {
 			await cleanup();
 		}
