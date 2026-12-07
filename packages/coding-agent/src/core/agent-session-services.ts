@@ -62,7 +62,6 @@ export interface CreateAgentSessionFromServicesOptions {
 	excludeTools?: CreateAgentSessionOptions["excludeTools"];
 	noTools?: CreateAgentSessionOptions["noTools"];
 	customTools?: ToolDefinition[];
-	sharedPromptCache?: CreateAgentSessionOptions["sharedPromptCache"];
 }
 
 /**
@@ -193,6 +192,12 @@ export async function createAgentSessionServices(
 	}
 	extensionsResult.runtime.pendingVirtualModelRegistrations = [];
 	await modelRuntime.refresh({ allowNetwork: false });
+	// A warning, like invalid settings: the runtime keeps working without the file's models, and an error would
+	// make the CLI exit.
+	const modelsJsonError = modelRuntime.getError();
+	if (modelsJsonError) {
+		diagnostics.push({ type: "warning", message: `models.json error: ${modelsJsonError}` });
+	}
 	diagnostics.push(...applyExtensionFlagValues(resourceLoader, options.extensionFlagValues));
 
 	return {
@@ -229,7 +234,6 @@ export async function createAgentSessionFromServices(
 		excludeTools: options.excludeTools,
 		noTools: options.noTools,
 		customTools: options.customTools,
-		sharedPromptCache: options.sharedPromptCache,
 		sessionStartEvent: options.sessionStartEvent,
 	});
 }

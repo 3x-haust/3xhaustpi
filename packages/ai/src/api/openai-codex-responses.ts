@@ -30,24 +30,12 @@ import { AssistantMessageEventStream } from "../utils/event-stream.ts";
 import { headersToRecord } from "../utils/headers.ts";
 import { getIdentityHeaders } from "../utils/identity.ts";
 import { resolveHttpProxyUrlForTarget } from "../utils/node-http-proxy.ts";
-import { getSystemMessageText } from "../utils/text.ts";
-import {
-	getDeclaredTools,
-	getInitialSystemMessage,
-	normalizeContext,
-	resolveTranscript,
-	resolveTranscriptTools,
-} from "../utils/transcript.ts";
+import { SseDecoder } from "../utils/sse.ts";
+import { getDeclaredTools, normalizeContext, resolveTranscript } from "../utils/transcript.ts";
 import { uuidv7 } from "../utils/uuid.ts";
 import { createGrammarToolInputProperties } from "./constrained-sampling.ts";
-import { OPENAI_WEB_SEARCH_TOOL, streamWithHostedWebSearch } from "./hosted-web-search.ts";
 import { clampOpenAIPromptCacheKey } from "./openai-prompt-cache.ts";
-import {
-	convertResponsesMessages,
-	convertResponsesTools,
-	getResponsesToolSupport,
-	processResponsesStream,
-} from "./openai-responses-shared.ts";
+import { convertResponsesMessages, prepareResponsesPrompt, processResponsesStream } from "./openai-responses-shared.ts";
 import { buildBaseOptions } from "./simple-options.ts";
 
 // ============================================================================
@@ -67,6 +55,8 @@ const CODEX_TOOL_CALL_PROVIDERS = new Set(["openai", "openai-codex", "opencode"]
 const WEBSOCKET_MESSAGE_TOO_BIG_CLOSE_CODE = 1009;
 const WEBSOCKET_CONNECTION_LIMIT_REACHED_CODE = "websocket_connection_limit_reached";
 const PREVIOUS_RESPONSE_NOT_FOUND_CODE = "previous_response_not_found";
+// The Responses API rejects max_output_tokens below 16: https://github.com/earendil-works/pi/issues/6265
+const MIN_OUTPUT_TOKENS = 16;
 
 const CODEX_RESPONSE_STATUSES = new Set<CodexResponseStatus>([
 	"completed",
@@ -95,19 +85,17 @@ interface RequestBody {
 	model: string;
 	store?: boolean;
 	stream?: boolean;
-	instructions?: string;
 	previous_response_id?: string;
 	input?: ResponseInput;
+	max_output_tokens?: number;
 	tools?: OpenAITool[];
 	tool_choice?: OpenAICodexResponsesOptions["toolChoice"];
 	parallel_tool_calls?: boolean;
-	temperature?: number;
 	reasoning?: { effort?: string; summary?: string };
 	service_tier?: ResponseCreateParamsStreaming["service_tier"];
 	text?: { verbosity?: string };
 	include?: string[];
 	prompt_cache_key?: string;
-	max_output_tokens?: number;
 	[key: string]: unknown;
 }
 
@@ -187,11 +175,15 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 			reject(new Error("Request was aborted"));
 			return;
 		}
-		const timeout = setTimeout(resolve, ms);
-		signal?.addEventListener("abort", () => {
+		const onAbort = () => {
 			clearTimeout(timeout);
 			reject(new Error("Request was aborted"));
-		});
+		};
+		const timeout = setTimeout(() => {
+			signal?.removeEventListener("abort", onAbort);
+			resolve();
+		}, ms);
+		signal?.addEventListener("abort", onAbort, { once: true });
 	});
 }
 
@@ -245,24 +237,19 @@ export const stream: StreamFunction<"openai-codex-responses", OpenAICodexRespons
 	model: Model<"openai-codex-responses">,
 	context: TranscriptContext,
 	options?: OpenAICodexResponsesOptions,
-): AssistantMessageEventStream =>
-	streamWithHostedWebSearch(model, options, (resolved) => streamOnce(model, context, resolved));
-
-function streamOnce(
-	model: Model<"openai-codex-responses">,
-	context: TranscriptContext,
-	options?: OpenAICodexResponsesOptions,
-): AssistantMessageEventStream {
+): AssistantMessageEventStream => {
 	const stream = new AssistantMessageEventStream();
 	const normalizedContext = resolveTranscript(context, model.compat?.supportsMidConvoSystemMessages);
 
 	(async () => {
+		const configurationUpdateEffort = getConfigurationUpdateEffort(model, options);
 		const output: AssistantMessage = {
 			role: "assistant",
 			content: [],
 			api: "openai-codex-responses" as Api,
 			provider: model.provider,
 			model: model.id,
+			...(configurationUpdateEffort === undefined ? {} : { providerThinkingLevel: configurationUpdateEffort }),
 			usage: {
 				input: 0,
 				output: 0,
@@ -286,27 +273,21 @@ function streamOnce(
 				getDeclaredTools(normalizedContext.messages),
 				model.compat?.supportsOpenAIGrammarTools ?? false,
 			);
-			const resourceSessionId =
-				options?.cacheRetention === "none" ? undefined : clampOpenAIPromptCacheKey(options?.sessionId);
-			const promptCacheKey =
-				options?.cacheRetention === "none" ? undefined : (options?.promptCacheKey ?? resourceSessionId);
-			const codexPromptCacheKey = clampOpenAIPromptCacheKey(promptCacheKey);
+			const cacheSessionId = options?.cacheRetention === "none" ? undefined : options?.sessionId;
+			const codexSessionId = clampOpenAIPromptCacheKey(cacheSessionId);
 			let body = buildRequestBody(
 				model,
 				normalizedContext,
 				options,
-				codexPromptCacheKey,
+				codexSessionId,
 				grammarToolInputProperties,
+				configurationUpdateEffort,
 			);
 			const nextBody = await options?.onPayload?.(body, model);
 			if (nextBody !== undefined) {
 				body = nextBody as RequestBody;
 			}
-			// Codex routes its cache by the session header and prompt_cache_key together; a shared key
-			// under per-session headers does not hit, so a shared key goes in both. Connection reuse,
-			// fallbacks and cleanup stay keyed by the per-session resourceSessionId.
-			const cacheRoutingId = codexPromptCacheKey ?? resourceSessionId;
-			const websocketRequestId = cacheRoutingId || uuidv7();
+			const websocketRequestId = codexSessionId || uuidv7();
 			// Codex expects an originator on every request; it is not attribution.
 			const identityHeaders = { originator: "pi", ...getIdentityHeaders(model, options?.identity) };
 			const sseHeaders = buildSSEHeaders(
@@ -315,7 +296,7 @@ function streamOnce(
 				options?.headers,
 				accountId,
 				apiKey,
-				cacheRoutingId,
+				codexSessionId,
 			);
 			const websocketHeaders = buildWebSocketHeaders(
 				identityHeaders,
@@ -330,9 +311,9 @@ function streamOnce(
 			const websocketConnectTimeoutMs = normalizeTimeoutMs(options?.websocketConnectTimeoutMs);
 			const transport = options?.transport || "auto";
 			let startEmitted = false;
-			const websocketDisabledForSession = transport !== "sse" && isWebSocketSseFallbackActive(resourceSessionId);
+			const websocketDisabledForSession = transport !== "sse" && isWebSocketSseFallbackActive(cacheSessionId);
 			if (websocketDisabledForSession) {
-				recordWebSocketSseFallback(resourceSessionId);
+				recordWebSocketSseFallback(cacheSessionId);
 			}
 
 			if (transport !== "sse" && !websocketDisabledForSession) {
@@ -358,7 +339,7 @@ function streamOnce(
 							},
 							httpTimeoutMs,
 							websocketConnectTimeoutMs,
-							resourceSessionId,
+							cacheSessionId,
 							accountId,
 							grammarToolInputProperties,
 							options,
@@ -400,11 +381,11 @@ function streamOnce(
 								requestBytes: new TextEncoder().encode(bodyJson).byteLength,
 							}),
 						);
-						recordWebSocketFailure(resourceSessionId, error);
+						recordWebSocketFailure(cacheSessionId, error);
 						if (websocketStarted) {
 							throw error;
 						}
-						recordWebSocketSseFallback(resourceSessionId);
+						recordWebSocketSseFallback(cacheSessionId);
 						break;
 					}
 				}
@@ -527,7 +508,7 @@ function streamOnce(
 	})();
 
 	return stream;
-}
+};
 
 export const streamSimple: StreamFunction<"openai-codex-responses", SimpleStreamOptions> = (
 	model: Model<"openai-codex-responses">,
@@ -543,8 +524,9 @@ export const streamSimple: StreamFunction<"openai-codex-responses", SimpleStream
 		...buildBaseOptions(model, context, options, apiKey),
 		toolChoice: options?.toolChoice,
 	} satisfies OpenAICodexResponsesOptions;
-	const clampedReasoning = options?.reasoning ? clampThinkingLevel(model, options.reasoning) : undefined;
-	const reasoningEffort = clampedReasoning === "off" ? undefined : clampedReasoning;
+	const clampedReasoning = options?.reasoning ? clampThinkingLevel(model, options.reasoning) : "off";
+	// Off is sent as effort none, so with configuration_update items switching to it keeps the cache.
+	const reasoningEffort = clampedReasoning !== "off" ? clampedReasoning : model.reasoning ? "none" : undefined;
 
 	return stream(model, context, {
 		...base,
@@ -556,45 +538,62 @@ export const streamSimple: StreamFunction<"openai-codex-responses", SimpleStream
 // Request Building
 // ============================================================================
 
+/** Effort to send in configuration_update items, or undefined to send it as reasoning.effort. */
+function getConfigurationUpdateEffort(
+	model: Model<"openai-codex-responses">,
+	options: OpenAICodexResponsesOptions | undefined,
+): string | undefined {
+	if (!model.compat?.supportsMidConvoEffort || options?.reasoningEffort === undefined) return undefined;
+	return resolveReasoningEffort(model, options.reasoningEffort) ?? undefined;
+}
+
+/** Provider-native effort for a requested level; null when the model takes no reasoning field for it. */
+function resolveReasoningEffort(
+	model: Model<"openai-codex-responses">,
+	reasoningEffort: NonNullable<OpenAICodexResponsesOptions["reasoningEffort"]>,
+): string | null {
+	if (reasoningEffort === "none") {
+		return model.thinkingLevelMap?.off === undefined ? "none" : model.thinkingLevelMap.off;
+	}
+	return model.thinkingLevelMap?.[reasoningEffort] ?? reasoningEffort;
+}
+
 function buildRequestBody(
 	model: Model<"openai-codex-responses">,
 	context: TranscriptContext,
 	options: OpenAICodexResponsesOptions | undefined,
 	cacheSessionId: string | undefined,
-	grammarToolInputProperties: ReadonlyMap<string, string> = createGrammarToolInputProperties(
-		getDeclaredTools(context.messages),
-		model.compat?.supportsOpenAIGrammarTools ?? false,
-	),
+	grammarToolInputProperties: ReadonlyMap<string, string>,
+	configurationUpdateEffort: string | undefined,
 ): RequestBody {
 	const supportsStrictMode = model.compat?.supportsStrictMode ?? true;
 	const supportsOpenAIGrammarTools = model.compat?.supportsOpenAIGrammarTools ?? false;
 	const supportsAdditionalTools = model.compat?.supportsAdditionalTools ?? false;
 	const supportsToolSearch = model.compat?.supportsToolSearch ?? false;
-	const transcriptTools = resolveTranscriptTools(
-		context.messages,
-		getResponsesToolSupport({
+	// Keep the system prompt in a leading developer item, not top-level instructions: GPT-6.2+
+	// appends instructions after input, preventing cache reuse across turns (#12273).
+	// On the Codex backend, medium + a high update can reason less than request-level high (#12361).
+	// Pin the initial effort instead. The public OpenAI Responses API was not implicated.
+	const { input, requestTools, requestEffortBaseline } = prepareResponsesPrompt(
+		model,
+		context,
+		CODEX_TOOL_CALL_PROVIDERS,
+		{
+			grammarToolInputProperties,
 			supportsMidConvoSystemMessages: model.compat?.supportsMidConvoSystemMessages ?? false,
 			supportsAdditionalTools,
 			supportsToolSearch,
-		}),
+			toolOptions: { strict: null, supportsStrictMode, supportsOpenAIGrammarTools },
+			configurationUpdateEffort,
+			effortBaseline: "initial",
+		},
 	);
-	const messages = convertResponsesMessages(model, context, CODEX_TOOL_CALL_PROVIDERS, {
-		includeSystemPrompt: false,
-		grammarToolInputProperties,
-		supportsMidConvoSystemMessages: model.compat?.supportsMidConvoSystemMessages ?? false,
-		supportsAdditionalTools,
-		supportsToolSearch,
-		toolOptions: { strict: null, supportsStrictMode, supportsOpenAIGrammarTools },
-	});
 
-	const initialSystemMessage = getInitialSystemMessage(context.messages);
-	const instructions = initialSystemMessage ? getSystemMessageText(initialSystemMessage) : "";
 	const body: RequestBody = {
 		model: model.id,
 		store: false,
 		stream: true,
-		instructions: instructions || "You are a helpful assistant.",
-		input: messages,
+		input,
 		text: { verbosity: options?.textVerbosity || "low" },
 		include: ["reasoning.encrypted_content"],
 		prompt_cache_key: cacheSessionId,
@@ -602,37 +601,18 @@ function buildRequestBody(
 		parallel_tool_calls: true,
 	};
 
-	if (options?.temperature !== undefined) {
-		body.temperature = options.temperature;
+	if (options?.maxTokens && (model.compat?.supportsMaxOutputTokens ?? true)) {
+		body.max_output_tokens = Math.max(options.maxTokens, MIN_OUTPUT_TOKENS);
 	}
 
 	if (options?.serviceTier !== undefined) {
 		body.service_tier = options.serviceTier;
 	}
 
-	if (options?.maxTokens !== undefined) {
-		// Codex rejects max_output_tokens below 16, like OpenAI Responses (a 1-token warm-up failed)
-		body.max_output_tokens = Math.max(16, Math.floor(options.maxTokens));
-	}
-
-	if (transcriptTools.requestTools.length > 0) {
-		body.tools = convertResponsesTools(transcriptTools.requestTools, {
-			strict: null,
-			supportsStrictMode,
-			supportsOpenAIGrammarTools,
-		});
-	}
-	if (options?.hostedWebSearch === true) {
-		body.tools = [...(body.tools ?? []), { ...OPENAI_WEB_SEARCH_TOOL }];
-	}
+	if (requestTools.length > 0) body.tools = requestTools;
 
 	if (options?.reasoningEffort !== undefined) {
-		const effort =
-			options.reasoningEffort === "none"
-				? model.thinkingLevelMap?.off === undefined
-					? "none"
-					: model.thinkingLevelMap.off
-				: (model.thinkingLevelMap?.[options.reasoningEffort] ?? options.reasoningEffort);
+		const effort = requestEffortBaseline ?? resolveReasoningEffort(model, options.reasoningEffort);
 		if (effort !== null) {
 			body.reasoning = {
 				effort,
@@ -643,6 +623,7 @@ function buildRequestBody(
 		body.reasoning = { effort: model.thinkingLevelMap?.off ?? "none" };
 	}
 
+	// No temperature: the ChatGPT Codex backend rejects it at every effort, including none (#11063).
 	return body;
 }
 
@@ -718,7 +699,6 @@ async function processStream(
 		stream,
 		model,
 		{
-			createResponseError: createCodexResponseError,
 			serviceTier: options?.serviceTier,
 			grammarToolInputProperties,
 			resolveServiceTier: resolveCodexServiceTier,
@@ -749,13 +729,6 @@ class CodexProtocolError extends Error {
 		this.payload = options?.payload;
 		this.cause = options?.cause;
 	}
-}
-
-function createCodexResponseError(event: Extract<ResponseStreamEvent, { type: "response.failed" }>): Error {
-	return new CodexApiError(event.response?.error?.message || "Codex response failed", {
-		code: event.response?.error?.code,
-		payload: { ...event },
-	});
 }
 
 class ProviderStreamEventCallbackError extends Error {
@@ -819,6 +792,13 @@ async function* mapCodexEvents(
 			});
 		}
 
+		if (type === "response.failed") {
+			const response = (event as { response?: { error?: { code?: string; message?: string } } }).response;
+			const code = response?.error?.code;
+			const message = response?.error?.message;
+			throw new CodexApiError(message || "Codex response failed", { code, payload: event });
+		}
+
 		if (type === "response.done" || type === "response.completed" || type === "response.incomplete") {
 			const response = (event as { response?: { status?: unknown; end_turn?: unknown } }).response;
 			if (typeof response?.end_turn === "boolean") {
@@ -848,8 +828,7 @@ async function* parseSSE(response: Response, signal?: AbortSignal): AsyncGenerat
 	if (!response.body) return;
 
 	const reader = response.body.getReader();
-	const decoder = new TextDecoder();
-	let buffer = "";
+	const sse = new SseDecoder();
 	const onAbort = () => {
 		void reader.cancel().catch(() => {});
 	};
@@ -864,33 +843,20 @@ async function* parseSSE(response: Response, signal?: AbortSignal): AsyncGenerat
 			if (signal?.aborted) {
 				throw new Error("Request was aborted");
 			}
-			buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
-			// Treat EOF as terminating the residual SSE frame.
-			if (done && buffer.trim()) buffer += "\n\n";
+			const events = done ? sse.end() : sse.push(value);
 
-			let idx = buffer.indexOf("\n\n");
-			while (idx !== -1) {
-				const chunk = buffer.slice(0, idx);
-				buffer = buffer.slice(idx + 2);
-
-				const dataLines = chunk
-					.split("\n")
-					.filter((l) => l.startsWith("data:"))
-					.map((l) => l.slice(5).trim());
-				if (dataLines.length > 0) {
-					const data = dataLines.join("\n").trim();
-					if (data && data !== "[DONE]") {
-						try {
-							yield JSON.parse(data) as Record<string, unknown>;
-						} catch (cause) {
-							throw new CodexProtocolError(`Invalid Codex SSE JSON: ${formatThrownValue(cause)}`, {
-								cause,
-								payload: data,
-							});
-						}
+			for (const event of events) {
+				const data = event.data.trim();
+				if (data && data !== "[DONE]") {
+					try {
+						yield JSON.parse(data) as Record<string, unknown>;
+					} catch (cause) {
+						throw new CodexProtocolError(`Invalid Codex SSE JSON: ${formatThrownValue(cause)}`, {
+							cause,
+							payload: data,
+						});
 					}
 				}
-				idx = buffer.indexOf("\n\n");
 			}
 
 			if (done) break;
@@ -912,7 +878,9 @@ async function* parseSSE(response: Response, signal?: AbortSignal): AsyncGenerat
 
 const OPENAI_BETA_RESPONSES_WEBSOCKETS = "responses_websockets=2026-02-06";
 const SESSION_WEBSOCKET_CACHE_TTL_MS = 5 * 60 * 1000;
-const SESSION_WEBSOCKET_MAX_AGE_MS = 55 * 60 * 1000;
+// The server closes a socket after 60 minutes, even mid-response, and the in-flight response is lost.
+// New requests open a fresh socket after 45 minutes, leaving 15 minutes for long responses.
+const SESSION_WEBSOCKET_MAX_AGE_MS = 45 * 60 * 1000;
 
 type WebSocketEventType = "open" | "message" | "error" | "close";
 type WebSocketListener = (event: unknown) => void;
@@ -1470,8 +1438,15 @@ async function* parseWebSocket(
 	}
 }
 
+// max_output_tokens only limits the new response: the clamp to the context window changes it as the input grows,
+// and OpenAI applies a changed limit to a continued response (#12444).
 function requestBodyWithoutInput(body: RequestBody): RequestBody {
-	const { input: _input, previous_response_id: _previousResponseId, ...rest } = body;
+	const {
+		input: _input,
+		previous_response_id: _previousResponseId,
+		max_output_tokens: _maxOutputTokens,
+		...rest
+	} = body;
 	return rest;
 }
 
@@ -1602,7 +1577,6 @@ async function processWebSocketStream(
 			stream,
 			model,
 			{
-				createResponseError: createCodexResponseError,
 				serviceTier: options?.serviceTier,
 				grammarToolInputProperties,
 				resolveServiceTier: resolveCodexServiceTier,
@@ -1616,10 +1590,7 @@ async function processWebSocketStream(
 				model,
 				normalizeContext({ messages: [output] }),
 				CODEX_TOOL_CALL_PROVIDERS,
-				{
-					includeSystemPrompt: false,
-					grammarToolInputProperties,
-				},
+				{ grammarToolInputProperties },
 			).filter((item) => item.type !== "function_call_output" && item.type !== "custom_tool_call_output");
 			entry.continuation = {
 				lastRequestBody: fullBody,

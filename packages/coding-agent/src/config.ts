@@ -4,7 +4,7 @@ import { homedir } from "os";
 import { basename, dirname, join, resolve, sep, win32 } from "path";
 import { fileURLToPath } from "url";
 import { spawnProcessSync } from "./utils/child-process.ts";
-import { normalizePath } from "./utils/paths.ts";
+import { normalizePath, pathsEqual } from "./utils/paths.ts";
 import { stripBom } from "./utils/text.ts";
 
 // =============================================================================
@@ -129,17 +129,24 @@ function getSelfUpdateCommandForMethod(
 		case "bun-binary":
 			return undefined;
 		case "pnpm": {
+			const match = readCommandOutput("pnpm", ["root", "-g"])
+				? undefined
+				: /^(.*[\\/]global[\\/][^\\/]+)[\\/]\.pnpm[\\/]/.exec(getPackageDir());
+			const binDirArgs = match
+				? [`--config.global-bin-dir=${process.env.PNPM_HOME || dirname(dirname(match[1]))}`]
+				: [];
 			return makeSelfUpdateCommand(
 				makeSelfUpdateCommandStep("pnpm", [
 					"install",
 					"-g",
 					"--ignore-scripts",
 					"--config.minimumReleaseAge=0",
+					...binDirArgs,
 					target.installSpec,
 				]),
 				target.packageName === installedPackageName
 					? undefined
-					: makeSelfUpdateCommandStep("pnpm", ["remove", "-g", installedPackageName]),
+					: makeSelfUpdateCommandStep("pnpm", ["remove", "-g", ...binDirArgs, installedPackageName]),
 			);
 		}
 		case "yarn":
@@ -602,9 +609,6 @@ export const VERSION: string = pkg.version || "0.0.0";
 // e.g., PI_CODING_AGENT_DIR or TAU_CODING_AGENT_DIR
 export const ENV_AGENT_DIR = `${APP_NAME.toUpperCase()}_CODING_AGENT_DIR`;
 export const ENV_SESSION_DIR = `${APP_NAME.toUpperCase()}_CODING_AGENT_SESSION_DIR`;
-// e.g., PI_MCP_DIR: where the global mcp.json, mcp-auth.json and mcp.log live (default: the agent dir).
-// A client that keeps several sets of MCP servers (one per workspace) points each session at its own.
-export const ENV_MCP_DIR = `${APP_NAME.toUpperCase()}_MCP_DIR`;
 
 export function expandTildePath(path: string): string {
 	return normalizePath(path);
@@ -620,20 +624,30 @@ export function getShareViewerUrl(gistId: string): string {
 
 // =============================================================================
 // User Config Paths (~/.pi/agent/*)
+// Read these when needed, never into a module-level constant. main() applies --agent-dir by setting
+// PI_CODING_AGENT_DIR after every module has loaded, so a value cached at load silently keeps ~/.pi/agent with the
+// flag, and pi mixes two profiles (for example credentials from the wrong auth.json). With the variable set before
+// pi starts it works, so tests that only set the variable do not catch it.
 // =============================================================================
 
-/** Where the global MCP config, OAuth credentials and log live: ${ENV_MCP_DIR}, else the agent dir. */
-export function getMcpDir(): string {
-	const envDir = process.env[ENV_MCP_DIR];
-	return envDir ? expandTildePath(envDir) : getAgentDir();
-}
-
-/** Get the agent config directory (e.g., ~/.pi/agent/) */
+/**
+ * Get the agent config directory (e.g., ~/.pi/agent/). `--agent-dir` sets PI_CODING_AGENT_DIR at startup, so this
+ * reads both. Do not cache the result at module load (see above).
+ */
 export function getAgentDir(): string {
 	const envDir = process.env[ENV_AGENT_DIR];
 	if (envDir) {
 		return expandTildePath(envDir);
 	}
+	return getHomeAgentDir();
+}
+
+/** True unless `--agent-dir` or PI_CODING_AGENT_DIR moved the agent config directory away from ~/.pi/agent/ */
+export function usesDefaultAgentDir(): boolean {
+	return pathsEqual(getAgentDir(), getHomeAgentDir());
+}
+
+function getHomeAgentDir(): string {
 	return join(homedir(), CONFIG_DIR_NAME, "agent");
 }
 

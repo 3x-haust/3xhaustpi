@@ -2,7 +2,7 @@ import { type Static, type TSchemaOptions, Type } from "typebox";
 import { ModelThinkingLevelSchema } from "./pi-ai-schemas.ts";
 import { SETTINGS_DEFAULTS } from "./settings-defaults.ts";
 
-function nonNegativeSafeInteger(options: { default?: number; description?: string } = {}) {
+function nonNegativeSafeInteger(options: { default?: number } = {}) {
 	return Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER, ...options });
 }
 
@@ -19,44 +19,9 @@ const CompactionSettingsSchema = Type.Object({
 	enabled: Type.Optional(Type.Boolean({ default: SETTINGS_DEFAULTS.compaction.enabled })),
 	reserveTokens: Type.Optional(nonNegativeSafeInteger({ default: SETTINGS_DEFAULTS.compaction.reserveTokens })),
 	keepRecentTokens: Type.Optional(nonNegativeSafeInteger({ default: SETTINGS_DEFAULTS.compaction.keepRecentTokens })),
-	maxContextTokens: Type.Optional(
-		nonNegativeSafeInteger({
-			description: "Compact at this context size even when the window is larger; 0 disables.",
-			default: SETTINGS_DEFAULTS.compaction.maxContextTokens,
-		}),
-	),
-	reuseCache: Type.Optional(
-		Type.Boolean({
-			description:
-				"Summarize by appending an instruction to the conversation as the session sent it, so the provider reads it from prompt cache. Falls back to a standalone summary request when the model does not answer with a summary.",
-			default: SETTINGS_DEFAULTS.compaction.reuseCache,
-		}),
-	),
 	modelOverrides: Type.Optional(
 		Type.Record(Type.String(), CompactionModelOverrideSchema, {
 			description: 'Per-model overrides keyed by exact "provider/modelId" strings.',
-		}),
-	),
-});
-
-const ContextPruningSettingsSchema = Type.Object({
-	enabled: Type.Optional(
-		Type.Boolean({
-			description:
-				"Replace old large tool results with a pointer to a file holding their text before compaction is needed.",
-			default: SETTINGS_DEFAULTS.contextPruning.enabled,
-		}),
-	),
-	protectRecentTokens: Type.Optional(
-		nonNegativeSafeInteger({
-			description: "Tool results inside this many most recent context tokens are never cleared.",
-			default: SETTINGS_DEFAULTS.contextPruning.protectRecentTokens,
-		}),
-	),
-	minSavingsTokens: Type.Optional(
-		nonNegativeSafeInteger({
-			description: "Clear only when at least this many tokens would be removed in one batch.",
-			default: SETTINGS_DEFAULTS.contextPruning.minSavingsTokens,
 		}),
 	),
 });
@@ -180,6 +145,33 @@ const WarningSettingsSchema = Type.Object({
 	anthropicExtraUsage: Type.Optional(Type.Boolean({ default: SETTINGS_DEFAULTS.warnings.anthropicExtraUsage })),
 });
 
+const NoticeSettingsSchema = Type.Object({
+	cacheMisses: Type.Optional(
+		Type.Boolean({
+			description: "Show a notice when a response re-bills a significant part of the prompt cache.",
+			default: SETTINGS_DEFAULTS.notices.cacheMisses,
+		}),
+	),
+	cacheWarming: Type.Optional(
+		Type.Boolean({
+			description: "Show the cost of cache warming requests.",
+			default: SETTINGS_DEFAULTS.notices.cacheWarming,
+		}),
+	),
+	compactionCosts: Type.Optional(
+		Type.Boolean({
+			description: "Show the cost of compactions and branch summaries.",
+			default: SETTINGS_DEFAULTS.notices.compactionCosts,
+		}),
+	),
+	reasoningDrops: Type.Optional(
+		Type.Boolean({
+			description: "Show a notice when a provider drops reasoning items from a request.",
+			default: SETTINGS_DEFAULTS.notices.reasoningDrops,
+		}),
+	),
+});
+
 function codemodeMode(options?: TSchemaOptions) {
 	return Type.Union([Type.Literal("on"), Type.Literal("only")], options);
 }
@@ -261,13 +253,6 @@ export const SettingsSchema = Type.Object(
 				{ default: SETTINGS_DEFAULTS.transport },
 			),
 		),
-		sharedPromptCache: Type.Optional(
-			Type.Boolean({
-				description:
-					"Key session requests by a hash of system prompt and tools, so sessions with the same prefix share one provider cache entry.",
-				default: SETTINGS_DEFAULTS.sharedPromptCache,
-			}),
-		),
 		sessionShareDestination: Type.Optional(
 			Type.Union([Type.Literal("auto"), Type.Literal("gist"), Type.Literal("radius")], {
 				description:
@@ -290,12 +275,6 @@ export const SettingsSchema = Type.Object(
 		branchSummary: Type.Optional(BranchSummarySettingsSchema),
 		retry: Type.Optional(RetrySettingsSchema),
 		hideThinkingBlock: Type.Optional(Type.Boolean({ default: SETTINGS_DEFAULTS.hideThinkingBlock })),
-		showCacheMissNotices: Type.Optional(
-			Type.Boolean({
-				description: "Show cache cost and provider recovery notices.",
-				default: SETTINGS_DEFAULTS.showCacheMissNotices,
-			}),
-		),
 		externalEditor: Type.Optional(
 			Type.String({ description: "Command for Ctrl+G external editor; takes precedence over VISUAL and EDITOR." }),
 		),
@@ -336,12 +315,6 @@ export const SettingsSchema = Type.Object(
 			Type.Boolean({
 				description: "Show the condensed changelog after update; use /changelog for the full changelog.",
 				default: SETTINGS_DEFAULTS.collapseChangelog,
-			}),
-		),
-		enableInstallTelemetry: Type.Optional(
-			Type.Boolean({
-				description: "Send an anonymous version and update ping after changelog-detected updates.",
-				default: SETTINGS_DEFAULTS.enableInstallTelemetry,
 			}),
 		),
 		enableAnalytics: Type.Optional(
@@ -439,6 +412,7 @@ export const SettingsSchema = Type.Object(
 		),
 		markdown: Type.Optional(MarkdownSettingsSchema),
 		warnings: Type.Optional(WarningSettingsSchema),
+		notices: Type.Optional(NoticeSettingsSchema),
 		codemode: Type.Optional(CodemodeSettingsSchema),
 		sessionDir: Type.Optional(
 			Type.String({
@@ -458,14 +432,6 @@ export const SettingsSchema = Type.Object(
 				description:
 					'Cache-warming profile. "idle" also warms between agent runs. Global only because each refresh costs money.',
 				default: SETTINGS_DEFAULTS.cacheWarming,
-			}),
-		),
-		contextPruning: Type.Optional(ContextPruningSettingsSchema),
-		cacheRetention: Type.Optional(
-			Type.Union([Type.Literal("auto"), Type.Literal("short"), Type.Literal("long")], {
-				description:
-					'Prompt cache lifetime for session requests. "auto" uses the long (1h) tier on subscription logins, where cache writes cost no extra money, and the provider default otherwise.',
-				default: SETTINGS_DEFAULTS.cacheRetention,
 			}),
 		),
 		websocketConnectTimeoutMs: Type.Optional(
@@ -511,6 +477,12 @@ export const SettingsSchema = Type.Object(
 		websockets: Type.Optional(
 			Type.Boolean({ description: "Legacy setting migrated to transport.", deprecated: true }),
 		),
+		showCacheMissNotices: Type.Optional(
+			Type.Boolean({
+				description: "Legacy setting migrated to notices.",
+				deprecated: true,
+			}),
+		),
 	},
 	{ additionalProperties: true },
 );
@@ -528,6 +500,7 @@ export interface ThinkingBudgetsSettings extends Static<typeof ThinkingBudgetsSe
 export type MermaidRenderingMode = NonNullable<Static<typeof MarkdownSettingsSchema>["mermaid"]>;
 export interface MarkdownSettings extends Static<typeof MarkdownSettingsSchema> {}
 export interface WarningSettings extends Static<typeof WarningSettingsSchema> {}
+export interface NoticeSettings extends Static<typeof NoticeSettingsSchema> {}
 export type CodemodeMode = Static<typeof CodemodeModeSchema>;
 export interface CodemodeSettings extends Static<typeof CodemodeSettingsSchema> {}
 export type DefaultProjectTrust = NonNullable<SettingsInput["defaultProjectTrust"]>;
@@ -538,8 +511,8 @@ export type PackageSource = Static<typeof PackageSourceSchema>;
 export type FullscreenExitOutput = NonNullable<SettingsInput["fullscreenExitOutput"]>;
 export type TuiMode = NonNullable<SettingsInput["tuiMode"]>;
 export type CacheWarmingMode = NonNullable<SettingsInput["cacheWarming"]>;
-export type CacheRetentionSetting = NonNullable<SettingsInput["cacheRetention"]>;
-export interface Settings extends Omit<SettingsInput, "queueMode" | "retry" | "skills" | "websockets"> {
+export interface Settings
+	extends Omit<SettingsInput, "queueMode" | "retry" | "showCacheMissNotices" | "skills" | "websockets"> {
 	retry?: RetrySettings;
 	skills?: string[];
 }
